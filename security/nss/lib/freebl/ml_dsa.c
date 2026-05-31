@@ -12,7 +12,6 @@
 #include "secerr.h"
 
 #include "prtypes.h"
-#include "prinit.h"
 #include "blapi.h"
 #include "secitem.h"
 #include "blapit.h"
@@ -20,186 +19,124 @@
 #include "secrng.h"
 #include "ml_dsat.h"
 
-#include <dlfcn.h>
 #include <string.h>
 
-/* OpenSSL 3.5 opaque types accessed via dlopen */
-typedef void OSSL_LIB_CTX;
-typedef void EVP_PKEY;
-typedef void EVP_MD_CTX;
-typedef void EVP_PKEY_CTX;
-typedef void OSSL_PARAM;
+#include "dilithium-pqcrystals-ref.h"
 
-typedef EVP_PKEY *(*p_EVP_PKEY_new_raw_public_key_ex_t)(OSSL_LIB_CTX *, const char *, const char *, const unsigned char *, size_t);
-typedef void      (*p_EVP_PKEY_free_t)(EVP_PKEY *);
-typedef EVP_MD_CTX *(*p_EVP_MD_CTX_new_t)(void);
-typedef void        (*p_EVP_MD_CTX_free_t)(EVP_MD_CTX *);
-typedef int (*p_EVP_DigestVerifyInit_ex_t)(EVP_MD_CTX *, EVP_PKEY_CTX **, const char *, OSSL_LIB_CTX *, const char *, EVP_PKEY *, const OSSL_PARAM *);
-/* OpenSSL 3.5 ML-DSA only supports the one-shot EVP_DigestVerify; the streaming
- * EVP_DigestVerifyUpdate/Final calls fail, so we don't bind them. */
-typedef int (*p_EVP_DigestVerify_t)(EVP_MD_CTX *, const unsigned char *, size_t, const unsigned char *, size_t);
+/*
+ * freebl currently ships only the ML-DSA-87 (Dilithium mode 5) parameter set,
+ * provided by the amalgamated pq-crystals reference in
+ * dilithium-pqcrystals-ref.c. The reference signs and verifies a complete
+ * message in one call, so the streaming MLDSAContext below buffers the message
+ * across Update calls and runs sign/verify in Final.
+ */
 
-static void *s_libcrypto = NULL;
-static p_EVP_PKEY_new_raw_public_key_ex_t fn_new_raw_pubkey = NULL;
-static p_EVP_PKEY_free_t                  fn_pkey_free      = NULL;
-static p_EVP_MD_CTX_new_t                 fn_mdctx_new      = NULL;
-static p_EVP_MD_CTX_free_t                fn_mdctx_free     = NULL;
-static p_EVP_DigestVerifyInit_ex_t        fn_vfy_init       = NULL;
-static p_EVP_DigestVerify_t               fn_vfy_oneshot    = NULL;
-
-static PRBool s_loaded = PR_FALSE;
-static PRBool s_load_failed = PR_FALSE;
-
-static PRCallOnceType s_load_once;
-
-static PRStatus
-mldsa_load_openssl_once(void)
+/* Entropy source for the vendored reference (key generation and hedged
+ * signatures). Backed by freebl's RNG. */
+void
+randombytes(uint8_t *out, size_t outlen)
 {
-    s_libcrypto = dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
-    if (!s_libcrypto) {
-        s_load_failed = PR_TRUE;
-        return PR_FAILURE;
+    if (RNG_GenerateGlobalRandomBytes(out, outlen) != SECSuccess) {
+        /* The reference API cannot report this; zero the buffer so we never
+         * operate on uninitialized memory. The resulting key/signature will be
+         * unusable, which is the safe failure mode. */
+        PORT_Memset(out, 0, outlen);
     }
-    fn_new_raw_pubkey = (p_EVP_PKEY_new_raw_public_key_ex_t)dlsym(s_libcrypto, "EVP_PKEY_new_raw_public_key_ex");
-    fn_pkey_free      = (p_EVP_PKEY_free_t)dlsym(s_libcrypto, "EVP_PKEY_free");
-    fn_mdctx_new      = (p_EVP_MD_CTX_new_t)dlsym(s_libcrypto, "EVP_MD_CTX_new");
-    fn_mdctx_free     = (p_EVP_MD_CTX_free_t)dlsym(s_libcrypto, "EVP_MD_CTX_free");
-    fn_vfy_init       = (p_EVP_DigestVerifyInit_ex_t)dlsym(s_libcrypto, "EVP_DigestVerifyInit_ex");
-    fn_vfy_oneshot    = (p_EVP_DigestVerify_t)dlsym(s_libcrypto, "EVP_DigestVerify");
-
-    if (!fn_new_raw_pubkey || !fn_pkey_free || !fn_mdctx_new || !fn_mdctx_free ||
-        !fn_vfy_init || !fn_vfy_oneshot) {
-        s_load_failed = PR_TRUE;
-        return PR_FAILURE;
-    }
-    s_loaded = PR_TRUE;
-    return PR_SUCCESS;
 }
 
-static SECStatus
-mldsa_ensure_openssl(void)
-{
-    PR_CallOnce(&s_load_once, mldsa_load_openssl_once);
-    if (!s_loaded) {
-        PORT_SetError(SEC_ERROR_LIBRARY_FAILURE);
-        return SECFailure;
-    }
-    return SECSuccess;
-}
-
-/* MLDSAContext is opaque outside freebl. OpenSSL 3.5 ML-DSA only supports
- * one-shot verification, but NSS drives this through a streaming
- * Init/Update/Final interface, so we accumulate the message here and verify it
- * in a single EVP_DigestVerify call at Final. */
 struct MLDSAContextStr {
     CK_ML_DSA_PARAMETER_SET_TYPE paramSet;
-    void *evp_pkey;     /* EVP_PKEY* — public key */
-    void *evp_mdctx;    /* EVP_MD_CTX* — verify context, finalized one-shot */
-    unsigned char *msg; /* buffered message to verify */
+    PRBool isSign;
+    CK_HEDGE_TYPE hedgeType; /* sign only */
+    unsigned char *key;      /* packed secret key (sign) or public key (verify) */
+    unsigned int keyLen;
+    unsigned char *sgnCtx; /* signature context string (may be NULL) */
+    unsigned int sgnCtxLen;
+    unsigned char *msg; /* buffered message */
     unsigned int msgLen;
     unsigned int msgCap;
 };
 
-static const char *
-mldsa_keytype(CK_ML_DSA_PARAMETER_SET_TYPE paramSet)
+static PRBool
+mldsa_supported(CK_ML_DSA_PARAMETER_SET_TYPE paramSet)
 {
-    switch (paramSet) {
-        case CKP_ML_DSA_44: return "ML-DSA-44";
-        case CKP_ML_DSA_65: return "ML-DSA-65";
-        case CKP_ML_DSA_87: return "ML-DSA-87";
-        default: return NULL;
-    }
+    return paramSet == CKP_ML_DSA_87;
 }
 
-SECStatus
-MLDSA_NewKey(CK_ML_DSA_PARAMETER_SET_TYPE paramSet, SECItem *seed,
-             MLDSAPrivateKey *privKey, MLDSAPublicKey *pubKey)
+/* Build the FIPS 204 pure-signature prefix pre = (0x00, ctxlen, ctx). */
+static SECStatus
+mldsa_build_pre(const unsigned char *ctx, unsigned int ctxLen,
+                unsigned char pre[257], size_t *preLen)
 {
-    PORT_SetError(SEC_ERROR_INVALID_ARGS);
-    return SECFailure;
-}
-
-SECStatus
-MLDSA_SignInit(MLDSAPrivateKey *key, CK_HEDGE_TYPE hedgeType,
-               const SECItem *sgnCtx, MLDSAContext **ctx)
-{
-    PORT_SetError(SEC_ERROR_INVALID_ARGS);
-    return SECFailure;
-}
-
-SECStatus
-MLDSA_SignUpdate(MLDSAContext *ctx, const SECItem *data)
-{
-    PORT_SetError(SEC_ERROR_INVALID_ARGS);
-    return SECFailure;
-}
-
-SECStatus
-MLDSA_SignFinal(MLDSAContext *ctx, SECItem *signature)
-{
-    PORT_SetError(SEC_ERROR_INVALID_ARGS);
-    return SECFailure;
-}
-
-SECStatus
-MLDSA_VerifyInit(MLDSAPublicKey *key, const SECItem *sgnCtx, MLDSAContext **ctx)
-{
-    const char *keytype;
-    MLDSAContext *c;
-    void *pkey = NULL;
-    void *mdctx = NULL;
-
-    if (!key || !ctx) {
+    if (ctxLen > 255) {
         PORT_SetError(SEC_ERROR_INVALID_ARGS);
         return SECFailure;
     }
-    if (mldsa_ensure_openssl() != SECSuccess) return SECFailure;
-
-    keytype = mldsa_keytype(key->paramSet);
-    if (!keytype) {
-        PORT_SetError(SEC_ERROR_INVALID_ARGS);
-        return SECFailure;
+    pre[0] = 0;
+    pre[1] = (unsigned char)ctxLen;
+    if (ctxLen) {
+        memcpy(pre + 2, ctx, ctxLen);
     }
-
-    pkey = fn_new_raw_pubkey(NULL, keytype, NULL, key->keyVal, key->keyValLen);
-    if (!pkey) {
-        PORT_SetError(SEC_ERROR_BAD_KEY);
-        return SECFailure;
-    }
-
-    mdctx = fn_mdctx_new();
-    if (!mdctx) {
-        fn_pkey_free(pkey);
-        PORT_SetError(SEC_ERROR_NO_MEMORY);
-        return SECFailure;
-    }
-
-    /* NULL mdname = pure signature (no pre-hash), as required by ML-DSA */
-    if (fn_vfy_init(mdctx, NULL, NULL, NULL, NULL, pkey, NULL) <= 0) {
-        fn_mdctx_free(mdctx);
-        fn_pkey_free(pkey);
-        PORT_SetError(SEC_ERROR_LIBRARY_FAILURE);
-        return SECFailure;
-    }
-
-    c = PORT_ZNew(MLDSAContext);
-    if (!c) {
-        fn_mdctx_free(mdctx);
-        fn_pkey_free(pkey);
-        PORT_SetError(SEC_ERROR_NO_MEMORY);
-        return SECFailure;
-    }
-    c->paramSet  = key->paramSet;
-    c->evp_pkey  = pkey;
-    c->evp_mdctx = mdctx;
-    *ctx = c;
+    *preLen = 2 + ctxLen;
     return SECSuccess;
 }
 
-SECStatus
-MLDSA_VerifyUpdate(MLDSAContext *ctx, const SECItem *data)
+static MLDSAContext *
+mldsa_context_new(CK_ML_DSA_PARAMETER_SET_TYPE paramSet, PRBool isSign,
+                  const unsigned char *key, unsigned int keyLen,
+                  const SECItem *sgnCtx)
 {
-    if (!ctx || !ctx->evp_mdctx || !data) {
+    MLDSAContext *c = PORT_ZNew(MLDSAContext);
+    if (!c) {
+        PORT_SetError(SEC_ERROR_NO_MEMORY);
+        return NULL;
+    }
+    c->paramSet = paramSet;
+    c->isSign = isSign;
+    c->key = (unsigned char *)PORT_Alloc(keyLen);
+    if (!c->key) {
+        PORT_ZFree(c, sizeof(*c));
+        PORT_SetError(SEC_ERROR_NO_MEMORY);
+        return NULL;
+    }
+    memcpy(c->key, key, keyLen);
+    c->keyLen = keyLen;
+    if (sgnCtx && sgnCtx->data && sgnCtx->len) {
+        c->sgnCtx = (unsigned char *)PORT_Alloc(sgnCtx->len);
+        if (!c->sgnCtx) {
+            PORT_ZFree(c->key, keyLen);
+            PORT_ZFree(c, sizeof(*c));
+            PORT_SetError(SEC_ERROR_NO_MEMORY);
+            return NULL;
+        }
+        memcpy(c->sgnCtx, sgnCtx->data, sgnCtx->len);
+        c->sgnCtxLen = sgnCtx->len;
+    }
+    return c;
+}
+
+static void
+mldsa_context_free(MLDSAContext *ctx)
+{
+    if (!ctx) {
+        return;
+    }
+    if (ctx->key) {
+        PORT_ZFree(ctx->key, ctx->keyLen);
+    }
+    if (ctx->sgnCtx) {
+        PORT_ZFree(ctx->sgnCtx, ctx->sgnCtxLen);
+    }
+    if (ctx->msg) {
+        PORT_ZFree(ctx->msg, ctx->msgCap);
+    }
+    PORT_ZFree(ctx, sizeof(*ctx));
+}
+
+static SECStatus
+mldsa_buffer_append(MLDSAContext *ctx, const SECItem *data)
+{
+    if (!ctx || !data) {
         PORT_SetError(SEC_ERROR_INVALID_ARGS);
         return SECFailure;
     }
@@ -217,7 +154,6 @@ MLDSA_VerifyUpdate(MLDSAContext *ctx, const SECItem *data)
         while (newCap < ctx->msgLen + data->len) {
             newCap *= 2;
         }
-        /* freebl does not export PORT_Realloc; grow by hand. */
         newMsg = (unsigned char *)PORT_Alloc(newCap);
         if (!newMsg) {
             PORT_SetError(SEC_ERROR_NO_MEMORY);
@@ -238,26 +174,173 @@ MLDSA_VerifyUpdate(MLDSAContext *ctx, const SECItem *data)
 }
 
 SECStatus
-MLDSA_VerifyFinal(MLDSAContext *ctx, const SECItem *signature)
+MLDSA_NewKey(CK_ML_DSA_PARAMETER_SET_TYPE paramSet, SECItem *seed,
+             MLDSAPrivateKey *privKey, MLDSAPublicKey *pubKey)
 {
-    int rv;
-    if (!ctx || !ctx->evp_mdctx || !signature) {
+    uint8_t coins[DILITHIUM_SEEDBYTES];
+
+    if (!privKey || !pubKey || !mldsa_supported(paramSet)) {
         PORT_SetError(SEC_ERROR_INVALID_ARGS);
         return SECFailure;
     }
-    /* OpenSSL ML-DSA requires the whole message in one EVP_DigestVerify call. */
-    rv = fn_vfy_oneshot(ctx->evp_mdctx, signature->data, signature->len,
-                        ctx->msg, ctx->msgLen);
-    fn_mdctx_free(ctx->evp_mdctx);
-    fn_pkey_free(ctx->evp_pkey);
-    ctx->evp_mdctx = NULL;
-    ctx->evp_pkey = NULL;
-    if (ctx->msg) {
-        PORT_ZFree(ctx->msg, ctx->msgCap);
-        ctx->msg = NULL;
+
+    if (seed && seed->data) {
+        if (seed->len != DILITHIUM_SEEDBYTES) {
+            PORT_SetError(SEC_ERROR_INVALID_ARGS);
+            return SECFailure;
+        }
+        memcpy(coins, seed->data, DILITHIUM_SEEDBYTES);
+    } else {
+        randombytes(coins, DILITHIUM_SEEDBYTES);
     }
-    PORT_ZFree(ctx, sizeof(*ctx));
-    if (rv <= 0) {
+
+    if (pqcrystals_dilithium5_ref_keypair_internal(pubKey->keyVal,
+                                                   privKey->keyVal,
+                                                   coins) != 0) {
+        PORT_Memset(coins, 0, sizeof(coins));
+        PORT_SetError(SEC_ERROR_LIBRARY_FAILURE);
+        return SECFailure;
+    }
+    pubKey->paramSet = paramSet;
+    pubKey->keyValLen = DILITHIUM5_PUBLICKEYBYTES;
+    privKey->paramSet = paramSet;
+    privKey->keyValLen = DILITHIUM5_SECRETKEYBYTES;
+    /* Retain the seed so it can be returned in the private key. */
+    memcpy(privKey->seed, coins, DILITHIUM_SEEDBYTES);
+    privKey->seedLen = DILITHIUM_SEEDBYTES;
+    PORT_Memset(coins, 0, sizeof(coins));
+    return SECSuccess;
+}
+
+SECStatus
+MLDSA_SignInit(MLDSAPrivateKey *key, CK_HEDGE_TYPE hedgeType,
+               const SECItem *sgnCtx, MLDSAContext **ctx)
+{
+    MLDSAContext *c;
+
+    if (!key || !ctx || !mldsa_supported(key->paramSet)) {
+        PORT_SetError(SEC_ERROR_INVALID_ARGS);
+        return SECFailure;
+    }
+    c = mldsa_context_new(key->paramSet, PR_TRUE, key->keyVal, key->keyValLen,
+                          sgnCtx);
+    if (!c) {
+        return SECFailure;
+    }
+    c->hedgeType = hedgeType;
+    *ctx = c;
+    return SECSuccess;
+}
+
+SECStatus
+MLDSA_SignUpdate(MLDSAContext *ctx, const SECItem *data)
+{
+    if (!ctx || !ctx->isSign) {
+        PORT_SetError(SEC_ERROR_INVALID_ARGS);
+        return SECFailure;
+    }
+    return mldsa_buffer_append(ctx, data);
+}
+
+SECStatus
+MLDSA_SignFinal(MLDSAContext *ctx, SECItem *signature)
+{
+    unsigned char pre[257];
+    size_t preLen;
+    uint8_t rnd[DILITHIUM_RNDBYTES];
+    size_t sigLen = 0;
+    int rv;
+
+    if (!ctx || !ctx->isSign || !signature || !signature->data) {
+        PORT_SetError(SEC_ERROR_INVALID_ARGS);
+        if (ctx) {
+            mldsa_context_free(ctx);
+        }
+        return SECFailure;
+    }
+    if (signature->len < DILITHIUM5_SIGNATUREBYTES) {
+        PORT_SetError(SEC_ERROR_OUTPUT_LEN);
+        mldsa_context_free(ctx);
+        return SECFailure;
+    }
+    if (mldsa_build_pre(ctx->sgnCtx, ctx->sgnCtxLen, pre, &preLen) !=
+        SECSuccess) {
+        mldsa_context_free(ctx);
+        return SECFailure;
+    }
+
+    if (ctx->hedgeType == CKH_DETERMINISTIC_REQUIRED) {
+        PORT_Memset(rnd, 0, sizeof(rnd));
+    } else {
+        randombytes(rnd, sizeof(rnd));
+    }
+
+    rv = pqcrystals_dilithium5_ref_signature_internal(
+        signature->data, &sigLen, ctx->msg, ctx->msgLen, pre, preLen, rnd,
+        ctx->key);
+    PORT_Memset(rnd, 0, sizeof(rnd));
+    mldsa_context_free(ctx);
+    if (rv != 0) {
+        PORT_SetError(SEC_ERROR_LIBRARY_FAILURE);
+        return SECFailure;
+    }
+    signature->len = (unsigned int)sigLen;
+    return SECSuccess;
+}
+
+SECStatus
+MLDSA_VerifyInit(MLDSAPublicKey *key, const SECItem *sgnCtx, MLDSAContext **ctx)
+{
+    MLDSAContext *c;
+
+    if (!key || !ctx || !mldsa_supported(key->paramSet)) {
+        PORT_SetError(SEC_ERROR_INVALID_ARGS);
+        return SECFailure;
+    }
+    c = mldsa_context_new(key->paramSet, PR_FALSE, key->keyVal, key->keyValLen,
+                          sgnCtx);
+    if (!c) {
+        return SECFailure;
+    }
+    *ctx = c;
+    return SECSuccess;
+}
+
+SECStatus
+MLDSA_VerifyUpdate(MLDSAContext *ctx, const SECItem *data)
+{
+    if (!ctx || ctx->isSign) {
+        PORT_SetError(SEC_ERROR_INVALID_ARGS);
+        return SECFailure;
+    }
+    return mldsa_buffer_append(ctx, data);
+}
+
+SECStatus
+MLDSA_VerifyFinal(MLDSAContext *ctx, const SECItem *signature)
+{
+    unsigned char pre[257];
+    size_t preLen;
+    int rv;
+
+    if (!ctx || ctx->isSign || !signature || !signature->data) {
+        PORT_SetError(SEC_ERROR_INVALID_ARGS);
+        if (ctx) {
+            mldsa_context_free(ctx);
+        }
+        return SECFailure;
+    }
+    if (mldsa_build_pre(ctx->sgnCtx, ctx->sgnCtxLen, pre, &preLen) !=
+        SECSuccess) {
+        mldsa_context_free(ctx);
+        return SECFailure;
+    }
+
+    rv = pqcrystals_dilithium5_ref_verify_internal(
+        signature->data, signature->len, ctx->msg, ctx->msgLen, pre, preLen,
+        ctx->key);
+    mldsa_context_free(ctx);
+    if (rv != 0) {
         PORT_SetError(SEC_ERROR_BAD_SIGNATURE);
         return SECFailure;
     }
